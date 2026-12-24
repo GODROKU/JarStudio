@@ -1,0 +1,73 @@
+# paketler/ klasörüne gönderilen güncelleme zip'inden TASLAK sürüm açar.
+# Taslağı JarStudio göremez; "Publish release" düğmesine elle basılınca görünür olur.
+name: Sürüm taslağı
+
+on:
+  push:
+    paths:
+      - "paketler/*.zip"
+
+permissions:
+  contents: write
+
+concurrency: surum-taslagi
+
+jobs:
+  taslak:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Paketi denetle ve taslağı aç
+        shell: bash
+        run: |
+          set -euo pipefail
+          hata() { echo "::error::$1"; exit 1; }
+
+          git clone --quiet "https://github.com/$GITHUB_REPOSITORY" depo
+          cd depo
+          git checkout --quiet "$GITHUB_SHA"
+
+          shopt -s nullglob
+          for zip in paketler/*.zip; do
+            ad=$(basename "$zip")
+            [[ "$ad" =~ ^JarStudio-guncelleme-(v[0-9]+\.[0-9]+\.[0-9]+)\.zip$ ]] \
+              || hata "$ad: dosya adı JarStudio-guncelleme-v0.1.N.zip biçiminde olmalı."
+            surum="${BASH_REMATCH[1]}"
+
+            # Yayımlanmış sürüme dokunulmaz; bekleyen taslak yenilenir.
+            taslak=$(gh release list --limit 200 --json tagName,isDraft \
+              --jq ".[] | select(.tagName == \"$surum\") | .isDraft")
+            if [ "$taslak" = "false" ]; then
+              echo "$surum zaten yayımlanmış, atlandı."
+              continue
+            fi
+
+            # Paket sağlam mı, içinde yalnız olması gerekenler mi var?
+            ic=$(mktemp -d)
+            unzip -q "$zip" -d "$ic" || hata "$ad: zip bozuk."
+            [ -f "$ic/guncelleme.txt" ] || hata "$ad: guncelleme.txt yok."
+            [ -f "$ic/JarStudio.jar" ] || hata "$ad: JarStudio.jar yok."
+            (cd "$ic" && sha256sum --check --strict --quiet guncelleme.txt) || hata "$ad: dosya özetleri tutmuyor."
+            fazla=$(cd "$ic" && find . -type f ! -name guncelleme.txt | sed 's|^\./||' | sort \
+              | comm -23 - <(cut -c67- guncelleme.txt | sort))
+            [ -z "$fazla" ] || hata "$ad: listede olmayan dosya var: $fazla"
+            if (cd "$ic" && find . -type f) | grep -Eiq '^\./(data|src|runtime)/|\.(java|properties|jsconn)$|surum\.txt$'; then
+              hata "$ad: herkese açık olmaması gereken dosya var."
+            fi
+            unzip -p "$ic/JarStudio.jar" Updater.class > "$ic/Updater.class" || hata "$ad: JarStudio.jar bozuk."
+            icteki=$(grep -aoE 'v[0-9]+\.[0-9]+\.[0-9]+' "$ic/Updater.class" | sort -u)
+            [ "$icteki" = "$surum" ] || hata "$ad: programın içindeki sürüm '$icteki', dosya adındaki '$surum'."
+
+            notlar="paketler/$surum.md"
+            [ -s "$notlar" ] || hata "$notlar yok; değişiklik notları bu dosyada olmalı."
+
+            if [ "$taslak" = "true" ]; then
+              gh release upload "$surum" "$zip" --clobber
+              gh release edit "$surum" --title "JarStudio $surum" --notes-file "$notlar"
+            else
+              gh release create "$surum" "$zip" --draft --target main --title "JarStudio $surum" --notes-file "$notlar"
+            fi
+            echo "$surum taslağı hazır: https://github.com/$GITHUB_REPOSITORY/releases" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
